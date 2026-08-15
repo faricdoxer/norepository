@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+from collections import OrderedDict
 import json
 import logging
 import os
@@ -26,8 +27,17 @@ from aiogram.types import (
 )
 
 from . import library, render
-from .config import ADMIN_IDS, ALLOW_USER_TEMPLATES, BOT_TOKEN, COLORS, MAX_TEXT_LEN, UserPrefs, prefs_store
-from .template import apply_text
+from .config import (
+    ADMIN_IDS,
+    ALLOW_USER_TEMPLATES,
+    BOT_TOKEN,
+    COLORS,
+    MAX_TEXT_LEN,
+    MIN_READABLE_PX,
+    UserPrefs,
+    prefs_store,
+)
+from .template import apply_text, text_metrics
 from .text_engine import TextStyle, available_fonts, supported_text
 
 log = logging.getLogger("emojitext")
@@ -118,8 +128,18 @@ def _style(prefs: UserPrefs) -> TextStyle:
     )
 
 
+_BUILD_CACHE: "OrderedDict[tuple, tuple[bytes, bytes, render.TgsReport]]" = OrderedDict()
+_CACHE_LIMIT = 32
+
+
 def _build(slug: str, text: str, prefs: UserPrefs) -> tuple[bytes, bytes, render.TgsReport]:
     """Синхронная сборка: .tgs + mp4-превью. Вызывается в отдельном потоке."""
+    key = (slug, text, prefs.font, prefs.color, prefs.outline, prefs.uppercase)
+    cached = _BUILD_CACHE.get(key)
+    if cached is not None:
+        _BUILD_CACHE.move_to_end(key)
+        return cached
+
     tpl = library.get(slug)
     if tpl is None:
         raise LookupError("Шаблон не найден")
@@ -133,6 +153,10 @@ def _build(slug: str, text: str, prefs: UserPrefs) -> tuple[bytes, bytes, render
             mp4 = fh.read()
     finally:
         os.unlink(mp4_path)
+
+    _BUILD_CACHE[key] = (payload, mp4, report)
+    while len(_BUILD_CACHE) > _CACHE_LIMIT:
+        _BUILD_CACHE.popitem(last=False)
     return payload, mp4, report
 
 
@@ -340,6 +364,14 @@ async def upload_template(message: Message, state: FSMContext) -> None:
         await message.answer("Не смог прочитать Lottie JSON.")
         return
 
+    problems = render.check_animation(anim)
+    if problems:
+        await message.answer(
+            "Telegram не примет такой шаблон:\n• " + "\n• ".join(problems) +
+            "\nПоправьте исходник (512×512, ≤60 fps, ≤3 с) и пришлите снова."
+        )
+        return
+
     slug = library.slugify(os.path.splitext(doc.file_name)[0])
     tpl = await asyncio.to_thread(library.add_template, anim, slug, None, "✨", [])
     slot = tpl.slot()
@@ -382,6 +414,14 @@ async def text_input(message: Message, state: FSMContext) -> None:
         return
     if missing:
         await message.answer("Пропустил символы, которых нет в шрифте: " + " ".join(sorted(missing)))
+
+    tpl = library.get(prefs.template)
+    metrics = await asyncio.to_thread(text_metrics, tpl.load(), clean, _style(prefs))
+    if metrics.height_px < MIN_READABLE_PX:
+        await message.answer(
+            f"Текст влезает, но получится мелким (~{metrics.height_px:.0f} px на 512×512). "
+            "Сократи надпись, если читаемость важна."
+        )
 
     await state.update_data(last_text=clean)
     await send_result(message, prefs.template, clean, prefs)

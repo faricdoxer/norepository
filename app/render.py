@@ -65,17 +65,23 @@ def pack(anim: dict) -> tuple[bytes, "TgsReport"]:
     return payload, report
 
 
-def check_tgs(anim: dict, payload: bytes) -> TgsReport:
+def check_animation(anim: dict) -> list[str]:
+    """Претензии Telegram к самой анимации: размер холста, частота кадров, длительность."""
     problems: list[str] = []
-    expected = TGS_SIZE if anim.get("w") != CUSTOM_EMOJI_SIZE else CUSTOM_EMOJI_SIZE
+    expected = CUSTOM_EMOJI_SIZE if anim.get("w") == CUSTOM_EMOJI_SIZE else TGS_SIZE
     if anim.get("w") != expected or anim.get("h") != expected:
-        problems.append(f"размер {anim.get('w')}x{anim.get('h')}, нужен {expected}x{expected}")
+        problems.append(f"холст {anim.get('w')}×{anim.get('h')}, нужен {expected}×{expected}")
     fps = anim.get("fr", 60)
     frames = anim.get("op", 0) - anim.get("ip", 0)
     if fps > TGS_MAX_FPS:
         problems.append(f"{fps} fps, максимум {TGS_MAX_FPS}")
     if fps and frames / fps > TGS_MAX_SECONDS + 1e-3:
-        problems.append(f"длительность {frames / fps:.2f} с, максимум {TGS_MAX_SECONDS} с")
+        problems.append(f"длительность {frames / fps:.2f} с, максимум {TGS_MAX_SECONDS:g} с")
+    return problems
+
+
+def check_tgs(anim: dict, payload: bytes) -> TgsReport:
+    problems = check_animation(anim)
     if len(payload) > TGS_MAX_BYTES:
         problems.append(f"{len(payload) / 1024:.1f} КБ, максимум 64 КБ")
     return TgsReport(ok=not problems, size=len(payload), problems=problems)

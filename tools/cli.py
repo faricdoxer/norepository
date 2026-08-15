@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app import library, render  # noqa: E402
 from app.config import COLORS  # noqa: E402
-from app.template import apply_text, find_slot  # noqa: E402
+from app.template import SLOT_KEY, apply_text, find_slot, save_template  # noqa: E402
 from app.text_engine import TextStyle  # noqa: E402
 
 
@@ -36,11 +36,44 @@ def cmd_import(args: argparse.Namespace) -> None:
         raise SystemExit("Файлы не найдены")
     for path in paths:
         anim = _read_lottie(path)
+        problems = render.check_animation(anim)
         slug = library.slugify(args.slug or os.path.splitext(os.path.basename(path))[0])
         tpl = library.add_template(anim, slug, args.title, args.emoji, args.tags or [])
+        if args.grow is not None:
+            _patch_slot(tpl, height_grow=args.grow)
         slot = find_slot(tpl.load())
         box = ", ".join(f"{v:.1f}" for v in slot.box)
-        print(f"{path} → templates/{tpl.slug}.json  слот={slot.source}  рамка=[{box}]")
+        scale = "×".join(f"{v:.2f}" for v in slot.scale_xy)
+        print(f"{path} → templates/{tpl.slug}.json  слот={slot.source}  рамка=[{box}]  масштаб={scale}")
+        if problems:
+            print("  ⚠️  Telegram не примет: " + "; ".join(problems))
+
+
+def _patch_slot(tpl, **changes) -> dict:
+    """Правит слот прямо в файле шаблона: рамку, запас по высоте, позицию в стопке."""
+    anim = tpl.load()
+    slot = find_slot(anim).to_dict()
+    slot.update({k: v for k, v in changes.items() if v is not None})
+    anim[SLOT_KEY] = slot
+    save_template(anim, tpl.path)
+    library.drop_preview(tpl.slug)
+    return slot
+
+
+def cmd_slot(args: argparse.Namespace) -> None:
+    tpl = library.get(args.slug)
+    if tpl is None:
+        raise SystemExit(f"Нет шаблона {args.slug}")
+    changes: dict = {}
+    if args.box:
+        changes["box"] = [float(v) for v in args.box]
+    if args.grow is not None:
+        changes["height_grow"] = args.grow
+    if args.insert_at is not None:
+        changes["insert_at"] = args.insert_at
+    slot = _patch_slot(tpl, **changes) if changes else find_slot(tpl.load()).to_dict()
+    for key in ("source", "layer_ref", "group_path", "box", "scale_xy", "insert_at", "height_grow", "style"):
+        print(f"{key:12} {slot[key]}")
 
 
 def cmd_list(_: argparse.Namespace) -> None:
@@ -82,10 +115,18 @@ def main() -> None:
     imp.add_argument("--title")
     imp.add_argument("--emoji", default="✨")
     imp.add_argument("--tags", nargs="*")
+    imp.add_argument("--grow", type=float, help="во сколько раз рамке можно подрасти на 2–3 строки")
     imp.set_defaults(func=cmd_import)
 
     lst = sub.add_parser("list", help="показать библиотеку")
     lst.set_defaults(func=cmd_list)
+
+    sl = sub.add_parser("slot", help="показать или поправить слот шаблона")
+    sl.add_argument("slug")
+    sl.add_argument("--box", nargs=4, metavar=("X", "Y", "W", "H"))
+    sl.add_argument("--grow", type=float)
+    sl.add_argument("--insert-at", type=int, dest="insert_at")
+    sl.set_defaults(func=cmd_slot)
 
     mk = sub.add_parser("make", help="собрать стикер")
     mk.add_argument("slug")
