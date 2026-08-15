@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
@@ -69,6 +70,25 @@ def list_templates() -> list[Template]:
 
 def get(slug: str) -> Template | None:
     return next((t for t in list_templates() if t.slug == slug), None)
+
+
+def find_by_name(query: str) -> Template | None:
+    """Шаблон по названию: точное совпадение, потом вхождение, потом опечатки."""
+    items = list_templates()
+    if not items:
+        return None
+    q = query.strip().lower().lstrip("/")
+    if not q:
+        return None
+    for tpl in items:
+        if q in (tpl.slug.lower(), tpl.title.lower(), tpl.emoji):
+            return tpl
+    partial = [t for t in items if q in t.title.lower() or q in t.slug.lower()]
+    if len(partial) == 1:
+        return partial[0]
+    names = {t.title.lower(): t for t in items} | {t.slug.lower(): t for t in items}
+    close = difflib.get_close_matches(q, list(names), n=1, cutoff=0.62)
+    return names[close[0]] if close else (partial[0] if partial else None)
 
 
 def add_template(

@@ -199,16 +199,67 @@ async def start(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
         "Привет! Я делаю анимированные эмодзи с твоим текстом.\n\n"
-        "1. Выбери шаблон\n2. Пришли текст\n3. Получи готовый стикер .tgs\n\n"
+        "1. Выбери шаблон — кнопкой или просто напиши название\n"
+        "2. Пришли текст\n3. Получи готовый стикер .tgs\n\n"
         "Текст автоматически вписывается в надпись шаблона и живёт вместе с анимацией — "
-        "он не съезжает ни на одном кадре.",
+        "он не съезжает ни на одном кадре.\n\n" + templates_list_text(),
         reply_markup=templates_kb(0),
+        parse_mode=ParseMode.HTML,
+    )
+
+
+def templates_list_text() -> str:
+    items = library.list_templates()
+    if not items:
+        return "Шаблонов пока нет."
+    lines = [f"{t.emoji} <b>{t.title}</b> — /t {t.slug}" for t in items]
+    return (
+        "Шаблоны в библиотеке:\n" + "\n".join(lines) +
+        "\n\nМожно нажать кнопку, отправить команду или просто написать название."
     )
 
 
 @router.message(Command("templates"))
 async def templates_cmd(message: Message) -> None:
-    await message.answer("Шаблоны:", reply_markup=templates_kb(0))
+    await message.answer(
+        templates_list_text(), reply_markup=templates_kb(0), parse_mode=ParseMode.HTML
+    )
+
+
+async def select_template(
+    message: Message, user_id: int, state: FSMContext, tpl: library.Template
+) -> None:
+    """Ставит шаблон текущим и просит текст — общий путь для кнопки, команды и названия."""
+    prefs = prefs_store.get(user_id)
+    prefs.template = tpl.slug
+    prefs_store.set(user_id, prefs)
+    await state.set_state(Flow.waiting_text)
+    try:
+        path = await asyncio.to_thread(library.preview, tpl, DEMO_TEXT, "mp4")
+        await message.answer_animation(
+            FSInputFile(path),
+            caption=f"{tpl.emoji} {tpl.title}\nПришли текст (до {MAX_TEXT_LEN} символов).",
+        )
+    except Exception:  # noqa: BLE001 — превью не критично, текст всё равно принимаем
+        log.exception("preview failed")
+        await message.answer(f"{tpl.emoji} {tpl.title}\nПришли текст.")
+
+
+@router.message(Command("t"))
+async def pick_by_name_cmd(message: Message, state: FSMContext) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        await message.answer(templates_list_text(), reply_markup=templates_kb(0), parse_mode=ParseMode.HTML)
+        return
+    tpl = library.find_by_name(parts[1])
+    if tpl is None:
+        await message.answer(
+            f"Не нашёл шаблон «{parts[1].strip()}».\n\n" + templates_list_text(),
+            reply_markup=templates_kb(0),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    await select_template(message, message.from_user.id, state, tpl)
 
 
 @router.message(Command("help"))
@@ -216,6 +267,7 @@ async def help_cmd(message: Message) -> None:
     admin = "\n\nАдмин: пришли .json или .tgs файлом, чтобы добавить шаблон. /drop <slug> — удалить."
     await message.answer(
         "/templates — список шаблонов\n"
+        "/t <название> — выбрать шаблон по названию\n"
         "/fonts — шрифт\n"
         "/color — цвет текста\n"
         "Просто пришли текст, если шаблон уже выбран."
@@ -242,25 +294,12 @@ async def page_cb(cq: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("tpl:"))
 async def pick_template(cq: CallbackQuery, state: FSMContext) -> None:
-    slug = cq.data.split(":", 1)[1]
-    tpl = library.get(slug)
+    tpl = library.get(cq.data.split(":", 1)[1])
     if tpl is None:
         await cq.answer("Шаблон пропал", show_alert=True)
         return
-    prefs = prefs_store.get(cq.from_user.id)
-    prefs.template = slug
-    prefs_store.set(cq.from_user.id, prefs)
-    await state.set_state(Flow.waiting_text)
     await cq.answer()
-    try:
-        path = await asyncio.to_thread(library.preview, tpl, DEMO_TEXT, "mp4")
-        await cq.message.answer_animation(
-            FSInputFile(path),
-            caption=f"{tpl.emoji} {tpl.title}\nПришли текст (до {MAX_TEXT_LEN} символов).",
-        )
-    except Exception:  # noqa: BLE001
-        log.exception("preview failed")
-        await cq.message.answer(f"{tpl.emoji} {tpl.title}\nПришли текст.")
+    await select_template(cq.message, cq.from_user.id, state, tpl)
 
 
 @router.callback_query(F.data == "again")
@@ -404,7 +443,16 @@ async def drop_cmd(message: Message) -> None:
 async def text_input(message: Message, state: FSMContext) -> None:
     prefs = prefs_store.get(message.from_user.id)
     if not prefs.template or library.get(prefs.template) is None:
-        await message.answer("Сначала выбери шаблон:", reply_markup=templates_kb(0))
+        # Шаблон ещё не выбран — значит первое сообщение это его название.
+        tpl = library.find_by_name(message.text)
+        if tpl is not None:
+            await select_template(message, message.from_user.id, state, tpl)
+            return
+        await message.answer(
+            "Сначала выбери шаблон — нажми кнопку или напиши название.\n\n" + templates_list_text(),
+            reply_markup=templates_kb(0),
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     text = message.text.strip()[:MAX_TEXT_LEN]
