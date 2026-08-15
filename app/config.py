@@ -14,6 +14,8 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").replace(";", ",").split(",") if x.strip().isdigit()}
 ALLOW_USER_TEMPLATES = os.environ.get("ALLOW_USER_TEMPLATES", "0") == "1"
 MAX_TEXT_LEN = int(os.environ.get("MAX_TEXT_LEN", "60"))
+# Цена одного стикера в звёздах Telegram (XTR)
+STARS_PRICE = int(os.environ.get("STARS_PRICE", "1"))
 # Ниже этой высоты (в пикселях холста 512×512) надпись читается плохо — предупреждаем
 MIN_READABLE_PX = float(os.environ.get("MIN_READABLE_PX", "14"))
 

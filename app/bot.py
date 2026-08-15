@@ -1,19 +1,21 @@
-"""Telegram-бот: шаблон + текст пользователя → готовый анимированный стикер (.tgs)."""
+"""Telegram-бот: выбор шаблона, текст пользователя, оплата звёздами, готовый стикер."""
 
 from __future__ import annotations
 
 import asyncio
 import gzip
-from collections import OrderedDict
 import json
 import logging
 import os
 import re
+import secrets
 import tempfile
+from collections import OrderedDict
+from dataclasses import dataclass, replace
 
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -23,7 +25,9 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LabeledPrice,
     Message,
+    PreCheckoutQuery,
 )
 
 from . import library, render
@@ -34,6 +38,7 @@ from .config import (
     COLORS,
     MAX_TEXT_LEN,
     MIN_READABLE_PX,
+    STARS_PRICE,
     UserPrefs,
     prefs_store,
 )
@@ -43,13 +48,35 @@ from .text_engine import TextStyle, available_fonts, supported_text
 log = logging.getLogger("emojitext")
 router = Router()
 
-PAGE_SIZE = 8
+GREETING = (
+    "Привет! Здесь ты можешь создать кастомные эмодзи/стикеры. "
+    "Выбирай какой хочешь и я пришлю тебе готовый стикер."
+)
+ASK_TEXT = "Пришли текст для стикера."
 DEMO_TEXT = "Ваш текст"
+PAGE_SIZE = 8
 
 
 class Flow(StatesGroup):
     waiting_text = State()
-    waiting_upload_name = State()
+
+
+@dataclass(frozen=True)
+class Order:
+    """Что именно оплачивает пользователь."""
+
+    user_id: int
+    slug: str
+    text: str
+    prefs: UserPrefs
+
+
+# Незакрытые заказы: живут от выставления счёта до выдачи стикера
+_ORDERS: "OrderedDict[str, Order]" = OrderedDict()
+_ORDERS_LIMIT = 512
+
+_BUILD_CACHE: "OrderedDict[tuple, tuple[bytes, render.TgsReport]]" = OrderedDict()
+_CACHE_LIMIT = 32
 
 
 # ------------------------------------------------------------------ клавиатуры
@@ -61,36 +88,48 @@ def templates_kb(page: int = 0) -> InlineKeyboardMarkup:
     page = max(0, min(page, pages - 1))
     chunk = items[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]
     rows = [
-        [InlineKeyboardButton(text=f"{t.emoji} {t.title}", callback_data=f"tpl:{t.slug}")]
-        for t in chunk
+        [
+            InlineKeyboardButton(text=f"{t.emoji} {t.title}", callback_data=f"tpl:{t.slug}")
+            for t in chunk[i : i + 2]
+        ]
+        for i in range(0, len(chunk), 2)
     ]
     if pages > 1:
         rows.append(
             [
-                InlineKeyboardButton(text="◀️", callback_data=f"page:{page - 1}"),
+                InlineKeyboardButton(text="‹", callback_data=f"page:{page - 1}"),
                 InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="noop"),
-                InlineKeyboardButton(text="▶️", callback_data=f"page:{page + 1}"),
+                InlineKeyboardButton(text="›", callback_data=f"page:{page + 1}"),
             ]
         )
-    return InlineKeyboardMarkup(inline_keyboard=rows or [[InlineKeyboardButton(text="Шаблонов пока нет", callback_data="noop")]])
+    return InlineKeyboardMarkup(
+        inline_keyboard=rows or [[InlineKeyboardButton(text="Пока пусто", callback_data="noop")]]
+    )
 
 
-def result_kb(prefs: UserPrefs) -> InlineKeyboardMarkup:
+def editor_kb(prefs: UserPrefs) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="✏️ Другой текст", callback_data="again"),
-                InlineKeyboardButton(text="🖼 Другой шаблон", callback_data="page:0"),
-            ],
-            [
-                InlineKeyboardButton(text="😀 100×100", callback_data="emoji"),
                 InlineKeyboardButton(text="🔤 Шрифт", callback_data="fonts"),
                 InlineKeyboardButton(text="🎨 Цвет", callback_data="colors"),
                 InlineKeyboardButton(
-                    text=("🟦 Контур: вкл" if prefs.outline else "⬜️ Контур: выкл"),
+                    text="🖋 Контур: вкл" if prefs.outline else "🖋 Контур: выкл",
                     callback_data="toggle:outline",
                 ),
             ],
+            [InlineKeyboardButton(text="🖼 Другой стикер", callback_data="page:0")],
+        ]
+    )
+
+
+def done_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✏️ Ещё с этим стикером", callback_data="again"),
+                InlineKeyboardButton(text="🖼 Другой стикер", callback_data="page:0"),
+            ]
         ]
     )
 
@@ -100,7 +139,7 @@ def fonts_kb() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text=os.path.splitext(f)[0], callback_data=f"font:{f}")]
         for f in available_fonts()
     ]
-    rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data="back")])
+    rows.append([InlineKeyboardButton(text="‹ Назад", callback_data="back")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -110,8 +149,8 @@ def colors_kb() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text=n, callback_data=f"color:{n}") for n in names[i : i + 2]]
         for i in range(0, len(names), 2)
     ]
-    rows.append([InlineKeyboardButton(text="🎭 Как в шаблоне", callback_data="color:auto")])
-    rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data="back")])
+    rows.append([InlineKeyboardButton(text="🎭 Как на шаблоне", callback_data="color:auto")])
+    rows.append([InlineKeyboardButton(text="‹ Назад", callback_data="back")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -128,67 +167,86 @@ def _style(prefs: UserPrefs) -> TextStyle:
     )
 
 
-_BUILD_CACHE: "OrderedDict[tuple, tuple[bytes, bytes, render.TgsReport]]" = OrderedDict()
-_CACHE_LIMIT = 32
-
-
-def _build(slug: str, text: str, prefs: UserPrefs) -> tuple[bytes, bytes, render.TgsReport]:
-    """Синхронная сборка: .tgs + mp4-превью. Вызывается в отдельном потоке."""
-    key = (slug, text, prefs.font, prefs.color, prefs.outline, prefs.uppercase)
+def _build_tgs(order: Order) -> tuple[bytes, render.TgsReport]:
+    """Синхронная сборка стикера. Вызывается в отдельном потоке."""
+    prefs = order.prefs
+    key = (order.slug, order.text, prefs.font, prefs.color, prefs.outline, prefs.uppercase)
     cached = _BUILD_CACHE.get(key)
     if cached is not None:
         _BUILD_CACHE.move_to_end(key)
         return cached
 
-    tpl = library.get(slug)
+    tpl = library.get(order.slug)
     if tpl is None:
-        raise LookupError("Шаблон не найден")
-    anim = apply_text(tpl.load(), text, _style(prefs))
-    payload, report = render.pack(anim)
-    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as fh:
-        mp4_path = fh.name
-    try:
-        render.render_video(anim, mp4_path, size=512, fps=30)
-        with open(mp4_path, "rb") as fh:
-            mp4 = fh.read()
-    finally:
-        os.unlink(mp4_path)
+        raise LookupError("шаблон недоступен")
+    anim = apply_text(tpl.load(), order.text, _style(prefs))
+    result = render.pack(anim)
 
-    _BUILD_CACHE[key] = (payload, mp4, report)
+    _BUILD_CACHE[key] = result
     while len(_BUILD_CACHE) > _CACHE_LIMIT:
         _BUILD_CACHE.popitem(last=False)
-    return payload, mp4, report
+    return result
 
 
-async def send_result(message: Message, slug: str, text: str, prefs: UserPrefs) -> None:
-    note = await message.answer("⏳ Рисую…")
+def _remember(order: Order) -> str:
+    order_id = secrets.token_hex(8)
+    _ORDERS[order_id] = order
+    while len(_ORDERS) > _ORDERS_LIMIT:
+        _ORDERS.popitem(last=False)
+    return order_id
+
+
+async def deliver(message: Message, order: Order, charge_id: str | None = None) -> None:
+    """Собирает и отправляет стикер; при неудаче возвращает звёзды."""
+    note = await message.answer("⏳ Собираю стикер…")
     try:
-        payload, mp4, report = await asyncio.to_thread(_build, slug, text, prefs)
+        payload, report = await asyncio.to_thread(_build_tgs, order)
     except Exception as exc:  # noqa: BLE001 — пользователю нужен понятный ответ
         log.exception("build failed")
         await note.edit_text(f"Не получилось собрать стикер: {exc}")
+        if charge_id:
+            try:
+                await message.bot.refund_star_payment(order.user_id, charge_id)
+                await message.answer("Звёзды вернул.")
+            except Exception:  # noqa: BLE001
+                log.exception("refund failed")
         return
     await note.delete()
 
-    safe = re.sub(r"\W+", "_", text.lower())[:20] or "sticker"
-    caption = f"«{text}» · {len(payload) / 1024:.1f} КБ"
-    if not report.ok:
-        caption += "\n⚠️ " + "; ".join(report.problems)
-    await message.answer_animation(
-        BufferedInputFile(mp4, filename=f"{safe}.mp4"),
-        caption=caption,
-        reply_markup=result_kb(prefs),
-    )
-
-    tgs = BufferedInputFile(payload, filename=f"{safe}.tgs")
+    name = re.sub(r"\W+", "_", order.text.lower())[:20] or "sticker"
+    file = BufferedInputFile(payload, filename=f"{name}.tgs")
     try:
-        await message.answer_sticker(tgs)
-    except Exception:  # noqa: BLE001 — не все аккаунты могут получать .tgs напрямую
+        await message.answer_sticker(file)
+        await message.answer_document(
+            BufferedInputFile(payload, filename=f"{name}.tgs"),
+            caption="Готово ✨ Файл пригодится, чтобы добавить стикер в свой набор через @Stickers.",
+            reply_markup=done_kb(),
+        )
+    except Exception:  # noqa: BLE001 — некоторые чаты не принимают .tgs напрямую
         log.info("sendSticker rejected, отправляю файлом")
         await message.answer_document(
-            BufferedInputFile(payload, filename=f"{safe}.tgs"),
-            caption="Файл .tgs — добавьте его в свой стикерпак через @Stickers",
+            BufferedInputFile(payload, filename=f"{name}.tgs"),
+            caption="Готово ✨ Добавь стикер в свой набор через @Stickers.",
+            reply_markup=done_kb(),
         )
+    if not report.ok:
+        await message.answer("⚠️ " + "; ".join(report.problems))
+
+
+async def send_invoice(message: Message, order: Order) -> None:
+    tpl = library.get(order.slug)
+    title = tpl.title if tpl else "Стикер"
+    emoji = tpl.emoji if tpl else "✨"
+    order_id = _remember(order)
+    await message.answer_invoice(
+        title=f"Стикер «{order.text}»",
+        description=f"{emoji} {title} — анимированный стикер с твоим текстом.",
+        payload=order_id,
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label=f"Стикер «{order.text}»", amount=STARS_PRICE)],
+        start_parameter="sticker",
+    )
 
 
 # -------------------------------------------------------------------- хендлеры
@@ -197,134 +255,84 @@ async def send_result(message: Message, slug: str, text: str, prefs: UserPrefs) 
 @router.message(CommandStart())
 async def start(message: Message, state: FSMContext) -> None:
     await state.clear()
-    await message.answer(
-        "Привет! Я делаю анимированные эмодзи с твоим текстом.\n\n"
-        "1. Выбери шаблон — кнопкой или просто напиши название\n"
-        "2. Пришли текст\n3. Получи готовый стикер .tgs\n\n"
-        "Текст автоматически вписывается в надпись шаблона и живёт вместе с анимацией — "
-        "он не съезжает ни на одном кадре.\n\n" + templates_list_text(),
-        reply_markup=templates_kb(0),
-        parse_mode=ParseMode.HTML,
-    )
-
-
-def templates_list_text() -> str:
-    items = library.list_templates()
-    if not items:
-        return "Шаблонов пока нет."
-    lines = [f"{t.emoji} <b>{t.title}</b> — /t {t.slug}" for t in items]
-    return (
-        "Шаблоны в библиотеке:\n" + "\n".join(lines) +
-        "\n\nМожно нажать кнопку, отправить команду или просто написать название."
-    )
+    await message.answer(GREETING, reply_markup=templates_kb(0))
 
 
 @router.message(Command("templates"))
 async def templates_cmd(message: Message) -> None:
-    await message.answer(
-        templates_list_text(), reply_markup=templates_kb(0), parse_mode=ParseMode.HTML
-    )
-
-
-async def select_template(
-    message: Message, user_id: int, state: FSMContext, tpl: library.Template
-) -> None:
-    """Ставит шаблон текущим и просит текст — общий путь для кнопки, команды и названия."""
-    prefs = prefs_store.get(user_id)
-    prefs.template = tpl.slug
-    prefs_store.set(user_id, prefs)
-    await state.set_state(Flow.waiting_text)
-    try:
-        path = await asyncio.to_thread(library.preview, tpl, DEMO_TEXT, "mp4")
-        await message.answer_animation(
-            FSInputFile(path),
-            caption=f"{tpl.emoji} {tpl.title}\nПришли текст (до {MAX_TEXT_LEN} символов).",
-        )
-    except Exception:  # noqa: BLE001 — превью не критично, текст всё равно принимаем
-        log.exception("preview failed")
-        await message.answer(f"{tpl.emoji} {tpl.title}\nПришли текст.")
-
-
-@router.message(Command("t"))
-async def pick_by_name_cmd(message: Message, state: FSMContext) -> None:
-    parts = (message.text or "").split(maxsplit=1)
-    if len(parts) < 2:
-        await message.answer(templates_list_text(), reply_markup=templates_kb(0), parse_mode=ParseMode.HTML)
-        return
-    tpl = library.find_by_name(parts[1])
-    if tpl is None:
-        await message.answer(
-            f"Не нашёл шаблон «{parts[1].strip()}».\n\n" + templates_list_text(),
-            reply_markup=templates_kb(0),
-            parse_mode=ParseMode.HTML,
-        )
-        return
-    await select_template(message, message.from_user.id, state, tpl)
+    await message.answer("Выбирай:", reply_markup=templates_kb(0))
 
 
 @router.message(Command("help"))
 async def help_cmd(message: Message) -> None:
-    admin = "\n\nАдмин: пришли .json или .tgs файлом, чтобы добавить шаблон. /drop <slug> — удалить."
-    await message.answer(
-        "/templates — список шаблонов\n"
-        "/t <название> — выбрать шаблон по названию\n"
-        "/fonts — шрифт\n"
-        "/color — цвет текста\n"
-        "Просто пришли текст, если шаблон уже выбран."
-        + (admin if message.from_user and message.from_user.id in ADMIN_IDS else "")
+    text = (
+        "Выбери стикер, пришли текст и оплати "
+        f"{STARS_PRICE} ⭐ — пришлю готовый.\n\n"
+        "/templates — выбрать стикер\n"
+        "/help — эта справка"
     )
+    if message.from_user and message.from_user.id in ADMIN_IDS:
+        text += "\n\nАдмин: .json или .tgs файлом — добавить шаблон, /drop <slug> — удалить."
+    await message.answer(text)
 
 
-@router.message(Command("fonts"))
-async def fonts_cmd(message: Message) -> None:
-    await message.answer("Шрифт:", reply_markup=fonts_kb())
-
-
-@router.message(Command("color"))
-async def color_cmd(message: Message) -> None:
-    await message.answer("Цвет текста:", reply_markup=colors_kb())
+async def open_editor(target: Message, user_id: int, state: FSMContext, tpl: library.Template) -> None:
+    """Показывает выбранный стикер и просит текст."""
+    prefs = prefs_store.get(user_id)
+    prefs.template = tpl.slug
+    prefs_store.set(user_id, prefs)
+    await state.set_state(Flow.waiting_text)
+    caption = f"{tpl.emoji} <b>{tpl.title}</b>\n{ASK_TEXT}"
+    try:
+        path = await asyncio.to_thread(library.preview, tpl, DEMO_TEXT, "mp4")
+        await target.answer_animation(
+            FSInputFile(path), caption=caption, reply_markup=editor_kb(prefs), parse_mode=ParseMode.HTML
+        )
+    except Exception:  # noqa: BLE001 — превью не критично, текст всё равно принимаем
+        log.exception("preview failed")
+        await target.answer(caption, reply_markup=editor_kb(prefs), parse_mode=ParseMode.HTML)
 
 
 @router.callback_query(F.data.startswith("page:"))
 async def page_cb(cq: CallbackQuery) -> None:
     page = int(cq.data.split(":", 1)[1])
-    await cq.message.edit_text("Выбери шаблон:", reply_markup=templates_kb(page))
     await cq.answer()
+    await cq.message.answer("Выбирай:", reply_markup=templates_kb(page))
 
 
 @router.callback_query(F.data.startswith("tpl:"))
 async def pick_template(cq: CallbackQuery, state: FSMContext) -> None:
     tpl = library.get(cq.data.split(":", 1)[1])
     if tpl is None:
-        await cq.answer("Шаблон пропал", show_alert=True)
+        await cq.answer("Этот стикер уже недоступен", show_alert=True)
         return
     await cq.answer()
-    await select_template(cq.message, cq.from_user.id, state, tpl)
+    await open_editor(cq.message, cq.from_user.id, state, tpl)
 
 
 @router.callback_query(F.data == "again")
 async def again_cb(cq: CallbackQuery, state: FSMContext) -> None:
-    await state.set_state(Flow.waiting_text)
-    await cq.message.answer("Давай новый текст.")
     await cq.answer()
+    await state.set_state(Flow.waiting_text)
+    await cq.message.answer(ASK_TEXT)
 
 
 @router.callback_query(F.data == "fonts")
 async def fonts_cb(cq: CallbackQuery) -> None:
-    await cq.message.answer("Шрифт:", reply_markup=fonts_kb())
     await cq.answer()
+    await cq.message.answer("Шрифт:", reply_markup=fonts_kb())
 
 
 @router.callback_query(F.data == "colors")
 async def colors_cb(cq: CallbackQuery) -> None:
-    await cq.message.answer("Цвет текста:", reply_markup=colors_kb())
     await cq.answer()
+    await cq.message.answer("Цвет текста:", reply_markup=colors_kb())
 
 
 @router.callback_query(F.data == "back")
 async def back_cb(cq: CallbackQuery) -> None:
-    await cq.message.edit_text("Выбери шаблон:", reply_markup=templates_kb(0))
     await cq.answer()
+    await cq.message.edit_text("Выбирай:", reply_markup=templates_kb(0))
 
 
 @router.callback_query(F.data.startswith(("font:", "color:", "toggle:")))
@@ -336,45 +344,14 @@ async def settings_cb(cq: CallbackQuery, state: FSMContext) -> None:
         label = f"Шрифт: {os.path.splitext(value)[0]}"
     elif kind == "color":
         prefs.color = None if value == "auto" else value
-        label = f"Цвет: {value}"
+        label = "Цвет: как на шаблоне" if value == "auto" else f"Цвет: {value}"
     else:
         prefs.outline = not prefs.outline
         label = f"Контур: {'вкл' if prefs.outline else 'выкл'}"
     prefs_store.set(cq.from_user.id, prefs)
     await cq.answer(label)
-
-    data = await state.get_data()
-    last = data.get("last_text")
-    if last and prefs.template:
-        await send_result(cq.message, prefs.template, last, prefs)
-    else:
-        await cq.message.answer(f"{label}. Пришли текст.")
-
-
-@router.callback_query(F.data == "emoji")
-async def emoji_cb(cq: CallbackQuery, state: FSMContext) -> None:
-    """Тот же стикер, но холстом 100×100 — формат кастом-эмодзи Telegram."""
-    prefs = prefs_store.get(cq.from_user.id)
-    data = await state.get_data()
-    text = data.get("last_text")
-    if not (text and prefs.template):
-        await cq.answer("Сначала пришли текст", show_alert=True)
-        return
-    await cq.answer("Собираю 100×100…")
-
-    def build() -> tuple[bytes, render.TgsReport]:
-        tpl = library.get(prefs.template)
-        anim = render.resize(apply_text(tpl.load(), text, _style(prefs)), render.CUSTOM_EMOJI_SIZE)
-        return render.pack(anim)
-
-    payload, report = await asyncio.to_thread(build)
-    safe = re.sub(r"\W+", "_", text.lower())[:20] or "emoji"
-    caption = "Кастом-эмодзи 100×100 — загрузите в @Stickers как эмодзи-пак."
-    if not report.ok:
-        caption += "\n⚠️ " + "; ".join(report.problems)
-    await cq.message.answer_document(
-        BufferedInputFile(payload, filename=f"{safe}_100.tgs"), caption=caption
-    )
+    await state.set_state(Flow.waiting_text)
+    await cq.message.answer(f"{label}. {ASK_TEXT}", reply_markup=editor_kb(prefs))
 
 
 @router.callback_query(F.data == "noop")
@@ -382,15 +359,65 @@ async def noop_cb(cq: CallbackQuery) -> None:
     await cq.answer()
 
 
+@router.message(F.text & ~F.text.startswith("/"))
+async def text_input(message: Message, state: FSMContext) -> None:
+    prefs = prefs_store.get(message.from_user.id)
+    tpl = library.get(prefs.template) if prefs.template else None
+    if tpl is None:
+        by_name = library.find_by_name(message.text)
+        if by_name is not None:
+            await open_editor(message, message.from_user.id, state, by_name)
+            return
+        await message.answer("Сначала выбери стикер:", reply_markup=templates_kb(0))
+        return
+
+    text = message.text.strip()[:MAX_TEXT_LEN]
+    clean, missing = supported_text(text, prefs.font)
+    if not clean.strip():
+        await message.answer("Такой текст не получится набрать этим шрифтом.")
+        return
+    if missing:
+        await message.answer("Эти символы шрифт не знает, пропустил: " + " ".join(sorted(missing)))
+
+    metrics = await asyncio.to_thread(text_metrics, tpl.load(), clean, _style(prefs))
+    if metrics.height_px < MIN_READABLE_PX:
+        await message.answer("Текст влезет, но будет мелким — лучше сократить.")
+
+    order = Order(user_id=message.from_user.id, slug=tpl.slug, text=clean, prefs=replace(prefs))
+    if message.from_user.id in ADMIN_IDS:
+        await deliver(message, order)
+        return
+    await send_invoice(message, order)
+
+
+@router.pre_checkout_query()
+async def pre_checkout(query: PreCheckoutQuery) -> None:
+    if query.invoice_payload in _ORDERS:
+        await query.answer(ok=True)
+    else:
+        await query.answer(ok=False, error_message="Заказ устарел, собери стикер заново.")
+
+
+@router.message(F.successful_payment)
+async def paid(message: Message, state: FSMContext) -> None:
+    payment = message.successful_payment
+    order = _ORDERS.pop(payment.invoice_payload, None)
+    if order is None:
+        await message.answer("Заказ не нашёлся. Напиши текст ещё раз — соберу без оплаты.")
+        return
+    await state.set_state(Flow.waiting_text)
+    await deliver(message, order, charge_id=payment.telegram_payment_charge_id)
+
+
 @router.message(F.document)
 async def upload_template(message: Message, state: FSMContext) -> None:
     is_admin = message.from_user.id in ADMIN_IDS
     if not (is_admin or ALLOW_USER_TEMPLATES):
-        await message.answer("Загружать шаблоны может только администратор.")
+        await message.answer("Файлы принимаю только от администратора.")
         return
     doc = message.document
     if not (doc.file_name or "").lower().endswith((".json", ".tgs")):
-        await message.answer("Нужен файл .json или .tgs с Lottie-анимацией.")
+        await message.answer("Нужен файл .json или .tgs.")
         return
 
     buf = await message.bot.download(doc)
@@ -400,14 +427,14 @@ async def upload_template(message: Message, state: FSMContext) -> None:
     try:
         anim = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        await message.answer("Не смог прочитать Lottie JSON.")
+        await message.answer("Не смог прочитать файл.")
         return
 
     problems = render.check_animation(anim)
     if problems:
         await message.answer(
-            "Telegram не примет такой шаблон:\n• " + "\n• ".join(problems) +
-            "\nПоправьте исходник (512×512, ≤60 fps, ≤3 с) и пришлите снова."
+            "Telegram не примет такой файл:\n• " + "\n• ".join(problems) +
+            "\nНужно 512×512, ≤60 fps, ≤3 с."
         )
         return
 
@@ -415,16 +442,11 @@ async def upload_template(message: Message, state: FSMContext) -> None:
     tpl = await asyncio.to_thread(library.add_template, anim, slug, None, "✨", [])
     slot = tpl.slot()
     await message.answer(
-        f"Шаблон «{tpl.title}» добавлен (slug: <code>{tpl.slug}</code>).\n"
-        f"Слот найден по: <b>{slot.source}</b>, рамка "
-        f"[{', '.join(f'{v:.0f}' for v in slot.box)}].",
+        f"Добавил «{tpl.title}» (<code>{tpl.slug}</code>). Слот: {slot.source}, "
+        f"рамка [{', '.join(f'{v:.0f}' for v in slot.box)}].",
         parse_mode=ParseMode.HTML,
     )
-    prefs = prefs_store.get(message.from_user.id)
-    prefs.template = tpl.slug
-    prefs_store.set(message.from_user.id, prefs)
-    await state.set_state(Flow.waiting_text)
-    await send_result(message, tpl.slug, DEMO_TEXT, prefs)
+    await open_editor(message, message.from_user.id, state, tpl)
 
 
 @router.message(Command("drop"))
@@ -436,43 +458,7 @@ async def drop_cmd(message: Message) -> None:
         await message.answer("Использование: /drop <slug>")
         return
     ok = library.delete_template(parts[1].strip())
-    await message.answer("Удалил." if ok else "Такого шаблона нет.")
-
-
-@router.message(F.text & ~F.text.startswith("/"))
-async def text_input(message: Message, state: FSMContext) -> None:
-    prefs = prefs_store.get(message.from_user.id)
-    if not prefs.template or library.get(prefs.template) is None:
-        # Шаблон ещё не выбран — значит первое сообщение это его название.
-        tpl = library.find_by_name(message.text)
-        if tpl is not None:
-            await select_template(message, message.from_user.id, state, tpl)
-            return
-        await message.answer(
-            "Сначала выбери шаблон — нажми кнопку или напиши название.\n\n" + templates_list_text(),
-            reply_markup=templates_kb(0),
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    text = message.text.strip()[:MAX_TEXT_LEN]
-    clean, missing = supported_text(text, prefs.font)
-    if not clean.strip():
-        await message.answer("В этом шрифте нет ни одного символа из твоего текста.")
-        return
-    if missing:
-        await message.answer("Пропустил символы, которых нет в шрифте: " + " ".join(sorted(missing)))
-
-    tpl = library.get(prefs.template)
-    metrics = await asyncio.to_thread(text_metrics, tpl.load(), clean, _style(prefs))
-    if metrics.height_px < MIN_READABLE_PX:
-        await message.answer(
-            f"Текст влезает, но получится мелким (~{metrics.height_px:.0f} px на 512×512). "
-            "Сократи надпись, если читаемость важна."
-        )
-
-    await state.update_data(last_text=clean)
-    await send_result(message, prefs.template, clean, prefs)
+    await message.answer("Удалил." if ok else "Такого нет.")
 
 
 async def main() -> None:
@@ -482,7 +468,7 @@ async def main() -> None:
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=None))
     dp = Dispatcher()
     dp.include_router(router)
-    log.info("templates: %s", ", ".join(t.slug for t in library.list_templates()) or "нет")
+    log.info("шаблоны: %s", ", ".join(t.slug for t in library.list_templates()) or "нет")
     await dp.start_polling(bot)
 
 
